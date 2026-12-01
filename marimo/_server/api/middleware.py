@@ -487,12 +487,16 @@ class _AsyncHTTPClient:
         raise ValueError("Failed to send request")
 
 
+class _UpstreamUnavailableError(ConnectionRefusedError):
+    pass
+
+
 class ProxyMiddleware:
     def __init__(
         self,
         app: ASGIApp,
         proxy_path: str,
-        target_url: str | Callable[[str], str],
+        target_url: str | Callable[[str], str | None],
         path_rewrite: Callable[[str], str] | None = None,
         connection_error_handler: Callable[
             [ConnectionRefusedError, str], Response
@@ -540,11 +544,25 @@ class ProxyMiddleware:
         )
 
     def _get_target_url(self, path: str) -> str:
-        """Get target URL either from rewrite function or default MPL logic."""
-        if callable(self.target_url):
-            return self.target_url(path)
+        target_url = (
+            self.target_url(path)
+            if callable(self.target_url)
+            else self.target_url
+        )
+        if target_url is None:
+            raise _UpstreamUnavailableError("Upstream has no address yet")
+        return target_url
 
-        return self.target_url
+    def _rewrite_path(self, path: str) -> str:
+        return self.path_rewrite(path) if self.path_rewrite else path
+
+    def _get_ws_url(self, path: str) -> str:
+        ws_url = urljoin(self._get_target_url(path), self._rewrite_path(path))
+        if ws_url.startswith("http"):
+            # http -> ws
+            # https -> wss
+            ws_url = ws_url.replace("http", "ws", 1)
+        return ws_url
 
     def _is_lsp_path(self, scope: Scope) -> bool:
         return "/lsp/" in scope.get("path", "")
@@ -581,22 +599,10 @@ class ProxyMiddleware:
                     scope, receive, send
                 )
 
-            ws_target_url = self._get_target_url(scope["path"])
-            ws_path = scope["path"]
-            if self.path_rewrite:
-                ws_path = self.path_rewrite(ws_path)
-            ws_url = urljoin(ws_target_url, ws_path)
-            if ws_url.startswith("http"):
-                # http -> ws
-                # https -> wss
-                ws_url = ws_url.replace("http", "ws", 1)
-
-            LOGGER.debug(f"Creating websocket proxy for {ws_url}")
             try:
-                await self._proxy_websocket(scope, receive, send, ws_url)
+                await self._proxy_websocket(scope, receive, send)
             except Exception as e:
                 LOGGER.error(f"Error proxying websocket: {e}")
-            LOGGER.debug(f"Done with websocket proxy for {ws_url}")
             return
 
         if scope["type"] != "http":
@@ -616,30 +622,26 @@ class ProxyMiddleware:
                 scope, receive, send
             )
 
-        target_base = self._get_target_url(request.url.path)
         # Remove proxy path prefix for proxied request
-        target_path = request.url.path
-        if self.path_rewrite:
-            target_path = self.path_rewrite(target_path)
+        target_path = self._rewrite_path(request.url.path)
         target_query = request.url.query.encode("utf-8")
-
-        # Create client if needed (for dynamic target URLs)
-        client = _AsyncHTTPClient(base_url=target_base)
 
         # Construct the URL object with path and query
         url = type("URL", (), {"path": target_path, "query": target_query})()
 
         headers = {k.decode(): v.decode() for k, v in request.headers.raw}
 
-        rp_req = client.build_request(
-            request.method,
-            url,
-            headers=headers,
-            content=request.stream(),
-        )
-
         response: StreamingResponse | Response
         try:
+            client = _AsyncHTTPClient(
+                base_url=self._get_target_url(request.url.path)
+            )
+            rp_req = client.build_request(
+                request.method,
+                url,
+                headers=headers,
+                content=request.stream(),
+            )
             rp_resp = await client.send(rp_req, stream=True)
             response = StreamingResponse(
                 rp_resp.aiter_raw(),
@@ -648,15 +650,12 @@ class ProxyMiddleware:
                 background=BackgroundTask(rp_resp.aclose),
             )
         except ConnectionRefusedError as e:
-            if self.connection_error_handler is not None:
-                response = self.connection_error_handler(e, request.url.path)
-            else:
-                raise
+            response = self.connection_error_handler(e, request.url.path)
 
         await response(scope, receive, send)
 
     async def _proxy_websocket(
-        self, scope: Scope, receive: Receive, send: Send, ws_url: str
+        self, scope: Scope, receive: Receive, send: Send
     ) -> None:
         websocket = WebSocket(scope, receive=receive, send=send)
 
@@ -679,21 +678,18 @@ class ProxyMiddleware:
                 raise
 
         try:
-            original_params = websocket.query_params
-            if original_params:
-                # Re-encode query params from Starlette's already-decoded
-                # values so spaces become %20 while preserving literal plus
-                # signs instead of incorrectly treating them as spaces.
-                # Strip the access_token param — it's only used by marimo
-                # for authentication and should not be forwarded to
-                # upstream LSP servers.
-                encoded_params = [
-                    (k, quote(v))
-                    for k, v in original_params.items()
-                    if k != TOKEN_QUERY_PARAM
-                ]
-                if encoded_params:
-                    ws_url = f"{ws_url}?{'&'.join(f'{k}={v}' for k, v in encoded_params)}"
+            # Re-encode query params from Starlette's already-decoded
+            # values so spaces become %20 while preserving literal plus
+            # signs instead of incorrectly treating them as spaces.
+            # Strip the access_token param — it's only used by marimo
+            # for authentication and should not be forwarded to
+            # upstream LSP servers.
+            encoded_params = [
+                f"{k}={quote(v)}"
+                for k, v in websocket.query_params.items()
+                if k != TOKEN_QUERY_PARAM
+            ]
+            query = f"?{'&'.join(encoded_params)}" if encoded_params else ""
             await websocket.accept()
 
             # Try to connect to the upstream WebSocket with retries
@@ -701,10 +697,13 @@ class ProxyMiddleware:
             exponential_backoff = 1.5
 
             async def get_client() -> ClientConnection:
-                retry_delay = 0.25  # seconds
+                path = scope["path"]
+                retry_delay = 0.25
 
                 for attempt in range(max_retries):
                     try:
+                        # The target may be assigned while we retry.
+                        ws_url = self._get_ws_url(path) + query
                         ws_client = await connect(
                             ws_url, additional_headers=self.websocket_headers
                         )
@@ -712,7 +711,7 @@ class ProxyMiddleware:
                         return ws_client
                     except Exception as e:
                         LOGGER.info(
-                            f"WebSocket connection attempt {attempt + 1}/{max_retries} failed for {ws_url}: {e}"
+                            f"WebSocket connection attempt {attempt + 1}/{max_retries} failed for {path}: {e}"
                         )
 
                         # If this is an LSP proxy path, attempt to bring up the
@@ -730,7 +729,7 @@ class ProxyMiddleware:
                             retry_delay *= exponential_backoff
                         else:
                             LOGGER.error(
-                                f"Failed to connect to {ws_url} after {max_retries} attempts. Final error: {e}"
+                                f"Failed to connect to {path} after {max_retries} attempts. Final error: {e}"
                             )
                             raise
 
@@ -795,14 +794,20 @@ class ProxyMiddleware:
                             task.cancel()
                     await safe_close()
                     await ws_client.close()
+        except _UpstreamUnavailableError:
+            await safe_close(
+                code=WebSocketCodes.TRY_AGAIN_LATER,
+                reason="Upstream unavailable",
+            )
+            raise
         except Exception as e:
-            LOGGER.error(f"WebSocket proxy error for {ws_url}: {e}")
+            LOGGER.error(f"WebSocket proxy error for {scope['path']}: {e}")
             # Check if this is a connection error suggesting the LSP server isn't running
             if "Connection refused" in str(e) or "Connect call failed" in str(
                 e
             ):
                 LOGGER.error(
-                    f"LSP server appears to be down at {ws_url}. Check if the LSP server started successfully."
+                    f"LSP server appears to be down for {scope['path']}. Check if the LSP server started successfully."
                 )
             await safe_close(code=WebSocketCodes.UNEXPECTED_ERROR)
             raise

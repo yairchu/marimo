@@ -160,7 +160,7 @@ def _create_lsps_proxy_middleware(
             ProxyMiddleware,
             proxy_path=f"{base_url}/lsp/{server.id}",
             target_url=lambda _, server=server: (
-                f"http://127.0.0.1:{server.port}"
+                f"http://127.0.0.1:{server.port}" if server.port else None
             ),
             websocket_headers={"Marimo-LSP-Token": server.auth_token},
         )

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from textwrap import dedent
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -25,6 +25,7 @@ from marimo._session.model import ConnectionState, SessionMode
 from marimo._session.notebook import AppFileManager
 from marimo._session.room import Room
 from marimo._types.ids import SessionId
+from tests._server.mocks import composite_lsp_with_pylsp_and_copilot
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -98,6 +99,38 @@ session_id = SessionId("test_session_id")
 async def test_start_lsp_server(session_manager: SessionManager) -> None:
     await session_manager.start_lsp_server()
     session_manager.lsp_server.start.assert_called_once()
+
+
+async def test_start_lsp_server_reports_dependency_failure(
+    session_manager: SessionManager, mock_session: Mock
+) -> None:
+    server = composite_lsp_with_pylsp_and_copilot()
+    session_manager.lsp_server = server
+    add_session(session_manager, session_id, mock_session)
+
+    with (
+        patch(
+            "marimo._server.lsp.find_free_port",
+            side_effect=[
+                RuntimeError("No free port"),
+                8000,
+                RuntimeError("No free port"),
+            ],
+        ),
+        patch.object(
+            server.servers["copilot"],
+            "validate_requirements",
+            return_value="Node.js is missing",
+        ),
+    ):
+        await session_manager.start_lsp_server()
+        await session_manager.start_lsp_server()
+
+    assert [
+        call.args[0].title for call in mock_session.notify.call_args_list
+    ] == [
+        "GitHub Copilot: Connection Error",
+    ]
 
 
 async def test_create_session_new(

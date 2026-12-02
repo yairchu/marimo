@@ -15,7 +15,6 @@ from marimo._config.config_schema import (
 from marimo._config.manager import (
     MarimoConfigManager,
     UserConfigStore,
-    get_default_config_manager,
 )
 from marimo._loggers import get_log_directory
 from marimo._messaging.notification import AlertNotification
@@ -30,6 +29,7 @@ from marimo._server.lsp import (
     any_lsp_server_running,
 )
 from marimo._utils.platform import is_windows
+from tests._server.mocks import composite_lsp_with_pylsp_and_copilot
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -407,23 +407,125 @@ def test_copilot_server_node_version_validation():
         assert result is True  # Should fail open
 
 
-def test_composite_server_probes_loopback_ports_excluding_editor():
-    config_reader = get_default_config_manager(current_path=None)
-    min_port = 8000
-    num_servers = len(CompositeLspServer.LANGUAGE_SERVERS)
-    ports = range(min_port, min_port + num_servers + 1)
+@pytest.mark.asyncio
+async def test_composite_server_probes_only_enabled_servers() -> None:
+    config_reader = mock.Mock()
+    config_reader.get_config.return_value = merge_default_config(
+        {"language_servers": {"pylsp": {"enabled": False}}}
+    )
 
     with mock.patch(
-        "marimo._server.lsp.find_free_port", side_effect=ports
+        "marimo._server.lsp.find_free_port", return_value=8001
     ) as find_free_port:
         server = CompositeLspServer(
-            config_reader, min_port=min_port, editor_port=8003
+            config_reader, min_port=8000, editor_port=8000
         )
+        assert not await server.start()
+        find_free_port.assert_not_called()
 
-    assert find_free_port.call_args_list == [
-        mock.call(port, addr="127.0.0.1", exclude={8003}) for port in ports
-    ]
-    assert [lsp.port for lsp in server.servers.values()] == list(ports)[1:]
+        config_reader.get_config.return_value = merge_default_config(
+            {"language_servers": {"pylsp": {"enabled": True}}}
+        )
+        with mock.patch.object(
+            server.servers["pylsp"], "start", return_value=None
+        ):
+            await server.start()
+            await server.start()
+
+    find_free_port.assert_called_once_with(
+        8000, addr="127.0.0.1", exclude={8000}
+    )
+    assert server.servers["pylsp"].port == 8001
+
+
+@pytest.mark.asyncio
+async def test_composite_server_retries_persistent_port_failures() -> None:
+    server = composite_lsp_with_pylsp_and_copilot()
+    with mock.patch(
+        "marimo._server.lsp.find_free_port",
+        side_effect=RuntimeError("Could not find a free port"),
+    ) as find_free_port:
+        assert not await server.start()
+        assert not await server.start()
+
+    assert find_free_port.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_composite_server_recovers_from_port_allocation_failure() -> (
+    None
+):
+    server = composite_lsp_with_pylsp_and_copilot()
+    pylsp = server.servers["pylsp"]
+    copilot = server.servers["copilot"]
+
+    with (
+        mock.patch(
+            "marimo._server.lsp.find_free_port",
+            side_effect=[
+                RuntimeError("Could not find a free port"),
+                8001,
+                8000,
+            ],
+        ) as find_free_port,
+        mock.patch.object(pylsp, "start", return_value=None) as start,
+        mock.patch.object(
+            copilot, "start", return_value=None
+        ) as start_copilot,
+        mock.patch.object(
+            pylsp, "restart_server", return_value=None
+        ) as restart,
+    ):
+        assert not await server.start()
+        start.assert_not_called()
+        start_copilot.assert_awaited_once()
+        assert pylsp.port == 0
+        assert copilot.port == 8001
+        health = await server.get_health()
+        error = health.servers[0].error
+        assert error is not None
+        assert "Could not allocate a loopback port" in error
+        assert health.servers[1].error is None
+
+        result = await server.restart()
+        find_free_port.assert_called_with(
+            8000, addr="127.0.0.1", exclude={8001}
+        )
+        assert result.success
+        assert result.restarted == ["pylsp"]
+        restart.assert_awaited_once()
+        assert pylsp.port == 8000
+        health = await server.get_health()
+        assert health.servers[0].error is None
+
+
+@pytest.mark.asyncio
+async def test_composite_server_restart_reallocates_port_of_stopped_server() -> (
+    None
+):
+    server = composite_lsp_with_pylsp_and_copilot()
+    pylsp = server.servers["pylsp"]
+    copilot = server.servers["copilot"]
+    pylsp.port = 8000
+    copilot.port = 8001
+
+    with (
+        mock.patch(
+            "marimo._server.lsp.find_free_port", return_value=8002
+        ) as find_free_port,
+        mock.patch.object(pylsp, "is_running", return_value=False),
+        mock.patch.object(copilot, "is_running", return_value=True),
+        mock.patch.object(pylsp, "restart_server", return_value=None),
+        mock.patch.object(copilot, "restart_server", return_value=None),
+    ):
+        result = await server.restart(server_ids=["pylsp", "copilot"])
+
+    assert result.success
+    find_free_port.assert_called_once_with(
+        8000, addr="127.0.0.1", exclude={8001}
+    )
+    assert pylsp.port == 8002
+    assert copilot.port == 8001
 
 
 def test_composite_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

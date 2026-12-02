@@ -5,8 +5,10 @@ import base64
 import contextlib
 import tempfile
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
 from uuid import uuid4
 
+from marimo._config.config import merge_default_config
 from marimo._config.manager import (
     MarimoConfigManager,
     UserConfigStore,
@@ -14,7 +16,7 @@ from marimo._config.manager import (
 )
 from marimo._server.api.deps import AppState
 from marimo._server.config import StarletteServerStateInit
-from marimo._server.lsp import NoopLspServer
+from marimo._server.lsp import CompositeLspServer, NoopLspServer
 from marimo._server.session_manager import SessionManager
 from marimo._server.tokens import AuthToken, SkewProtectionToken
 from marimo._server.workspace import (
@@ -335,3 +337,14 @@ def token_header(
         "Authorization": f"Basic {encoded}",
         "Marimo-Server-Token": skew_id,
     }
+
+
+def composite_lsp_with_pylsp_and_copilot() -> CompositeLspServer:
+    config_reader = Mock()
+    config_reader.get_config.return_value = merge_default_config(
+        {
+            "language_servers": {"pylsp": {"enabled": True}},
+            "completion": {"copilot": "github"},
+        }
+    )
+    return CompositeLspServer(config_reader, min_port=8000)
